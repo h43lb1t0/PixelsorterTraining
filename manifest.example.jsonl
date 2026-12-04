@@ -1,0 +1,27 @@
+{
+  "sourceImage": "original/example.jpg",
+  "split": "train",
+  "variants": [
+    {
+      "variationIndex": 1,
+      "tier": 2,
+      "params": {
+        "sortBy": "Hue",
+        "direction": "RowLeftToRight",
+        "masks": {
+          "useSubjectMask": false,
+          "useCannyMask": true,
+          "useLuminanceMask": true,
+          "combinationMode": "Subtract",
+          "canny": { "thresholdPercent": 98 },
+          "luminance": { "thresholdPercent": 69, "inverted": false }
+        }
+      }
+    },
+    {
+      "variationIndex": 2,
+      "tier": 0,
+      "params": { "...": "..." }
+    }
+  ]
+}

@@ -312,10 +312,10 @@ def predict_best_params(
         raise ValueError(f"Unknown sortBy mode(s): {invalid}. Available: {all_sort_by}")
 
     # 1. Preprocess image & compute low-level statistics
-    rgb_hwc, orig_size = load_and_preprocess_image(image_path)
-    raw_stats = compute_low_level_stats(rgb_hwc, orig_size)
+    enc_hwc, stats_hwc, orig_size = load_and_preprocess_image(image_path)
+    raw_stats = compute_low_level_stats(stats_hwc, orig_size)
     std_stats = standardize_stats(raw_stats, stat_mean, stat_std, eps=stat_eps)
-    img_nchw = np.transpose(rgb_hwc, (2, 0, 1))[None, :, :, :].astype(np.float32)
+    img_nchw = np.transpose(enc_hwc, (2, 0, 1))[None, :, :, :].astype(np.float32)
 
     # 2. Run encoder.onnx once
     enc_sess = ort.InferenceSession(str(encoder_path), providers=["CPUExecutionProvider"])

@@ -13,7 +13,10 @@ import onnxruntime as ort
 import torch
 
 from .dataset_schema import ManifestRecord
+from .feature_cache import ENCODER_INPUTS_FILENAME, load_encoder_inputs
 from .image_stats import (
+    ENCODER_MIN_GRID,
+    ENCODER_PATCH_SIZE,
     LOW_LEVEL_STAT_NAMES,
     STANDARDIZATION_EPS,
     compute_low_level_stats,
@@ -50,11 +53,14 @@ def export_models_to_onnx(
     encoder_cpu = encoder.to("cpu").eval()
     scorer_cpu = scorer.to("cpu").eval()
 
-    dummy_image = torch.rand(1, 3, 224, 224, dtype=torch.float32)
+    # Non-square dummy input prevents torch.export from specializing H == W
+    dummy_image = torch.rand(1, 3, 182, 280, dtype=torch.float32)
     dummy_img_feat = torch.randn(7, img_feat_dim, dtype=torch.float32)
     dummy_param_feat = torch.randn(7, param_feat_dim, dtype=torch.float32)
 
-    # Export encoder.onnx (fixed batch 1, [1, 3, 224, 224] -> [1, 384])
+    # Export encoder.onnx (batch 1, dynamic H/W as multiples of 14 -> [1, 768])
+    gh = torch.export.Dim("gh", min=ENCODER_MIN_GRID, max=64)
+    gw = torch.export.Dim("gw", min=ENCODER_MIN_GRID, max=64)
     torch.onnx.export(
         encoder_cpu,
         (dummy_image,),
@@ -64,6 +70,7 @@ def export_models_to_onnx(
         do_constant_folding=True,
         input_names=["image"],
         output_names=["embedding"],
+        dynamic_shapes={"image": {2: ENCODER_PATCH_SIZE * gh, 3: ENCODER_PATCH_SIZE * gw}},
         external_data=False,
     )
     _ensure_single_file_onnx(encoder_path)
@@ -174,8 +181,8 @@ def verify_onnx_parity(
     with torch.no_grad():
         for idx in sample_indices:
             rec = records[int(idx)]
-            rgb_hwc, orig_size = load_and_preprocess_image(project_root / rec.source_image)
-            img_nchw = np.transpose(rgb_hwc, (2, 0, 1))[None, :, :, :].astype(np.float32)
+            enc_hwc, stats_hwc, orig_size = load_and_preprocess_image(project_root / rec.source_image)
+            img_nchw = np.transpose(enc_hwc, (2, 0, 1))[None, :, :, :].astype(np.float32)
 
             # Encoder parity
             pt_emb = encoder_cpu(torch.from_numpy(img_nchw)).numpy()
@@ -184,9 +191,9 @@ def verify_onnx_parity(
             max_enc_diff = max(max_enc_diff, enc_diff)
 
             # Scorer parity on all valid variants
-            raw_s = compute_low_level_stats(rgb_hwc, orig_size)
+            raw_s = compute_low_level_stats(stats_hwc, orig_size)
             std_s = standardize_stats(raw_s, stat_mean, stat_std, eps=STANDARDIZATION_EPS)
-            img_feat = np.concatenate([ort_emb[0], std_s], axis=0).astype(np.float32)  # [422]
+            img_feat = np.concatenate([ort_emb[0], std_s], axis=0).astype(np.float32)  # [806]
             vmask_i = cache["variant_mask"][int(idx)]
             par_batch = param_features[int(idx)][vmask_i].astype(np.float32)
             img_batch = np.repeat(img_feat[None, :], par_batch.shape[0], axis=0)
@@ -296,14 +303,14 @@ def generate_parity_test_json(
     examples: list[dict[str, Any]] = []
     for idx in chosen[:num_examples]:
         rec = records[idx]
-        rgb_hwc, orig_size = load_and_preprocess_image(project_root / rec.source_image)
-        img_nchw = np.transpose(rgb_hwc, (2, 0, 1))[None, :, :, :].astype(np.float32)
+        enc_hwc, stats_hwc, orig_size = load_and_preprocess_image(project_root / rec.source_image)
+        img_nchw = np.transpose(enc_hwc, (2, 0, 1))[None, :, :, :].astype(np.float32)
 
-        ort_emb = enc_sess.run(["embedding"], {"image": img_nchw})[0][0]  # [384]
-        raw_s = compute_low_level_stats(rgb_hwc, orig_size)
+        ort_emb = enc_sess.run(["embedding"], {"image": img_nchw})[0][0]  # [768]
+        raw_s = compute_low_level_stats(stats_hwc, orig_size)
         std_s = standardize_stats(raw_s, stat_mean, stat_std, eps=STANDARDIZATION_EPS)
 
-        img_feat = np.concatenate([ort_emb, std_s], axis=0).astype(np.float32)  # [422]
+        img_feat = np.concatenate([ort_emb, std_s], axis=0).astype(np.float32)  # [806]
         par_vecs = np.stack([param_encoder.encode(v["params"]) for v in rec.variants], axis=0)
         img_batch = np.repeat(img_feat[None, :], len(rec.variants), axis=0)
         ort_scores = scr_sess.run(
@@ -325,6 +332,8 @@ def generate_parity_test_json(
             "sourceImage": rec.source_image,
             "split": rec.split,
             "orig_size": {"width": int(orig_size[0]), "height": int(orig_size[1])},
+            "encoder_input_size": {"width": int(enc_hwc.shape[1]), "height": int(enc_hwc.shape[0])},
+            "stats_input_size": {"width": int(stats_hwc.shape[1]), "height": int(stats_hwc.shape[0])},
             "raw_low_level_stats": [float(x) for x in raw_s],
             "raw_low_level_stats_by_name": {
                 name: float(raw_s[k]) for k, name in enumerate(LOW_LEVEL_STAT_NAMES)
@@ -336,7 +345,7 @@ def generate_parity_test_json(
         })
 
     payload = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "description": (
             "Numerical parity reference for C# (.NET MAUI) preprocessing, low-level stats, "
             "parameter encoding, encoder.onnx, and scorer.onnx."
@@ -370,8 +379,8 @@ def benchmark_quantized_encoder(
     )
     onnx.checker.check_model(onnx.load(str(int8_path)))
 
-    resized_cache_path = project_root / "cache" / "resized_224.npy"
-    resized_u8 = np.load(resized_cache_path) if resized_cache_path.exists() else None
+    enc_inputs_path = project_root / "cache" / ENCODER_INPUTS_FILENAME
+    cached_enc_images = load_encoder_inputs(enc_inputs_path)[0] if enc_inputs_path.exists() else None
 
     def _eval_onnx_pair(enc_path: Path) -> tuple[dict[str, Any], float]:
         enc_sess = ort.InferenceSession(str(enc_path), providers=["CPUExecutionProvider"])
@@ -388,12 +397,12 @@ def benchmark_quantized_encoder(
         scores = np.zeros((n_val, n_vars), dtype=np.float32)
 
         for pos, idx in enumerate(val_indices):
-            if resized_u8 is not None:
-                img_nchw = (resized_u8[int(idx)][None, :, :, :].astype(np.float32)) / 255.0
+            if cached_enc_images is not None:
+                img_nchw = (cached_enc_images[int(idx)][None, :, :, :].astype(np.float32)) / 255.0
             else:
                 rec = records[int(idx)]
-                rgb_hwc, _ = load_and_preprocess_image(project_root / rec.source_image)
-                img_nchw = np.transpose(rgb_hwc, (2, 0, 1))[None, :, :, :].astype(np.float32)
+                enc_hwc, _, _ = load_and_preprocess_image(project_root / rec.source_image)
+                img_nchw = np.transpose(enc_hwc, (2, 0, 1))[None, :, :, :].astype(np.float32)
             emb = enc_sess.run(["embedding"], {"image": img_nchw})[0][0]
             img_feat = np.concatenate([emb, std_stats[int(idx)]], axis=0).astype(np.float32)
             img_batch = np.repeat(img_feat[None, :], n_vars, axis=0)

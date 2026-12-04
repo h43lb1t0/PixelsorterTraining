@@ -58,23 +58,72 @@ LOW_LEVEL_STAT_NAMES: list[str] = [
 
 STANDARDIZATION_EPS: float = 1e-6
 
+# --- Encoder input geometry (aspect-preserving, fixed patch budget) ---
+# The encoder image keeps the original aspect ratio. Its size is chosen so that the number of
+# 14x14 ViT patches is ~ENCODER_PATCH_BUDGET (256 == 16x16 == the compute cost of 224x224).
+# A square image therefore maps to exactly 224x224. Raise the budget (e.g. 576 ~ 336x336)
+# to feed DINOv2 a higher resolution at ~quadratic extra cost.
+ENCODER_PATCH_SIZE: int = 14
+ENCODER_PATCH_BUDGET: int = 256
+ENCODER_MAX_ASPECT: float = 4.0  # aspect ratios beyond 4:1 / 1:4 are squashed to this limit
+ENCODER_MIN_GRID: int = 4
 
-def load_and_preprocess_image(image_path: Path) -> Tuple[np.ndarray, Tuple[int, int]]:
+# --- Low-level stats image geometry (aspect-preserving, fixed long side) ---
+STATS_LONG_SIDE: int = 768
+
+
+def _round_half_up(x: float) -> int:
+    """Deterministic rounding (C#: (int)Math.Floor(x + 0.5))."""
+    return int(math.floor(x + 0.5))
+
+
+def compute_encoder_size(orig_w: int, orig_h: int) -> Tuple[int, int]:
+    """Return (width, height) of the encoder input: multiples of 14, aspect-preserving, ~256 patches."""
+    aspect = float(orig_w) / float(orig_h)
+    aspect = min(ENCODER_MAX_ASPECT, max(1.0 / ENCODER_MAX_ASPECT, aspect))
+    grid_w = max(ENCODER_MIN_GRID, _round_half_up(math.sqrt(ENCODER_PATCH_BUDGET * aspect)))
+    grid_h = max(ENCODER_MIN_GRID, _round_half_up(math.sqrt(ENCODER_PATCH_BUDGET / aspect)))
+    return grid_w * ENCODER_PATCH_SIZE, grid_h * ENCODER_PATCH_SIZE
+
+
+def compute_stats_size(orig_w: int, orig_h: int) -> Tuple[int, int]:
+    """Return (width, height) of the stats image: aspect-preserving, long side = STATS_LONG_SIDE."""
+    if orig_w >= orig_h:
+        w = STATS_LONG_SIDE
+        h = max(3, _round_half_up(STATS_LONG_SIDE * orig_h / orig_w))
+    else:
+        h = STATS_LONG_SIDE
+        w = max(3, _round_half_up(STATS_LONG_SIDE * orig_w / orig_h))
+    return w, h
+
+
+def load_and_preprocess_image(
+    image_path: Path,
+) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int]]:
     """
-    Load image, apply EXIF orientation, convert to RGB, and bilinearly resize to 224x224
-    without center-cropping.
+    Load image, apply EXIF orientation, convert to RGB, and produce two bilinear resizes
+    (no cropping, aspect ratio preserved):
 
     Returns:
-        rgb_hwc: float32 numpy array of shape (224, 224, 3) with values in [0.0, 1.0]
+        enc_hwc:   float32 (H_enc, W_enc, 3) in [0, 1], sizes from compute_encoder_size()
+        stats_hwc: float32 (H_st, W_st, 3) in [0, 1], sizes from compute_stats_size()
         orig_size: (width, height) after EXIF orientation
     """
     with Image.open(image_path) as im:
         im = ImageOps.exif_transpose(im)
         im = im.convert("RGB")
         orig_w, orig_h = im.size
-        im_resized = im.resize((224, 224), Image.Resampling.BILINEAR)
-        rgb_hwc = np.asarray(im_resized, dtype=np.float32) / 255.0
-    return rgb_hwc, (orig_w, orig_h)
+        enc_im = im.resize(compute_encoder_size(orig_w, orig_h), Image.Resampling.BILINEAR)
+        st_im = im.resize(compute_stats_size(orig_w, orig_h), Image.Resampling.BILINEAR)
+        enc_hwc = np.asarray(enc_im, dtype=np.float32) / 255.0
+        stats_hwc = np.asarray(st_im, dtype=np.float32) / 255.0
+    return enc_hwc, stats_hwc, (orig_w, orig_h)
+
+
+def _grid_bounds(n: int) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]:
+    b1 = _round_half_up(n / 3.0)
+    b2 = _round_half_up(2.0 * n / 3.0)
+    return ((0, b1), (b1, b2), (b2, n))
 
 
 def compute_low_level_stats(rgb_hwc: np.ndarray, orig_size: Tuple[int, int]) -> np.ndarray:
@@ -82,7 +131,7 @@ def compute_low_level_stats(rgb_hwc: np.ndarray, orig_size: Tuple[int, int]) -> 
     Compute the 38 low-level image statistics with simple operations easily portable to C#.
 
     Args:
-        rgb_hwc: float32 array of shape (224, 224, 3) in [0.0, 1.0].
+        rgb_hwc: float32 array of shape (H, W, 3) in [0.0, 1.0] (the stats image).
         orig_size: (width, height) of the EXIF-oriented original image.
 
     Returns:
@@ -123,7 +172,7 @@ def compute_low_level_stats(rgb_hwc: np.ndarray, orig_size: Tuple[int, int]) -> 
     temp_rb_mean = float(np.mean(r - b))
     tint_g_rb_mean = float(np.mean(g - 0.5 * (r + b)))
 
-    # 3x3 Sobel filter on 224x224 luminance Y (valid interior pixels [1:223, 1:223], 222x222)
+    # 3x3 Sobel filter on luminance Y (valid interior pixels only, (H-2) x (W-2))
     gx = (
         -1.0 * y[0:-2, 0:-2] + 1.0 * y[0:-2, 2:]
         - 2.0 * y[1:-1, 0:-2] + 2.0 * y[1:-1, 2:]
@@ -145,20 +194,22 @@ def compute_low_level_stats(rgb_hwc: np.ndarray, orig_size: Tuple[int, int]) -> 
     edge_y_mean = float(np.mean(np.abs(gy)) / 4.0)
     edge_hv_ratio = float((edge_x_mean - edge_y_mean) / (edge_x_mean + edge_y_mean + 1e-6))
 
-    # 3x3 spatial luminance grid on 224x224: splits [0:75], [75:149], [149:224]
-    lum_bounds = ((0, 75), (75, 149), (149, 224))
+    # 3x3 spatial luminance grid on H x W: bounds round(k*n/3)
+    lum_rows = _grid_bounds(y.shape[0])
+    lum_cols = _grid_bounds(y.shape[1])
     grid_lum = [
         float(np.mean(y[r0:r1, c0:c1]))
-        for r0, r1 in lum_bounds
-        for c0, c1 in lum_bounds
+        for r0, r1 in lum_rows
+        for c0, c1 in lum_cols
     ]
 
-    # 3x3 spatial edge grid on 222x222 interior: splits [0:74], [74:148], [148:222]
-    edge_bounds = ((0, 74), (74, 148), (148, 222))
+    # 3x3 spatial edge grid on the (H-2) x (W-2) Sobel interior
+    edge_rows = _grid_bounds(grad.shape[0])
+    edge_cols = _grid_bounds(grad.shape[1])
     grid_edge = [
         float(np.mean(grad[r0:r1, c0:c1]))
-        for r0, r1 in edge_bounds
-        for c0, c1 in edge_bounds
+        for r0, r1 in edge_rows
+        for c0, c1 in edge_cols
     ]
 
     return np.array(
@@ -215,16 +266,31 @@ feature encoding used during training and ONNX export. Implement every step iden
 1. **Decode & EXIF Orientation:** Decode the input image and apply EXIF orientation (`exif_transpose`) **before** measuring original dimensions.
 2. **Original Dimensions:** Record `(origWidth, origHeight)` of the EXIF-oriented image.
 3. **Color Space:** Convert to 3-channel sRGB (`R, G, B`).
-4. **Resize (No Center-Crop):** Resize directly to `224 x 224` using bilinear interpolation (`PIL.Image.Resampling.BILINEAR`). Do **not** center-crop.
-5. **Normalization for `encoder.onnx`:** Convert each 8-bit channel `c in [0..255]` to `float32` via `c / 255.0f` in `[0.0, 1.0]`, arranged in `NCHW` layout `[1, 3, 224, 224]` (`channel 0 = R`, `channel 1 = G`, `channel 2 = B`).
+4. **Two bilinear resizes (`PIL.Image.Resampling.BILINEAR`), both aspect-preserving, no cropping, no padding.**
+   Define `roundHalfUp(x) = floor(x + 0.5)`.
+   * **Encoder image** (fixed ViT patch budget `P = 256`, patch size `14`, aspect clip `4.0`):
+     ```text
+     a      = clamp(origWidth / origHeight, 1/4, 4)
+     gridW  = max(4, roundHalfUp(sqrt(P * a)))
+     gridH  = max(4, roundHalfUp(sqrt(P / a)))
+     encW   = 14 * gridW,  encH = 14 * gridH        (square image -> 224 x 224)
+     ```
+   * **Stats image** (long side `768`):
+     ```text
+     if origWidth >= origHeight: stW = 768, stH = max(3, roundHalfUp(768 * origHeight / origWidth))
+     else:                       stH = 768, stW = max(3, roundHalfUp(768 * origWidth / origHeight))
+     ```
+5. **Normalization for `encoder.onnx`:** Convert each 8-bit channel `c in [0..255]` of the **encoder image** to `float32` via `c / 255.0f` in `[0.0, 1.0]`, arranged in `NCHW` layout `[1, 3, encH, encW]` (`channel 0 = R`, `channel 1 = G`, `channel 2 = B`). The ONNX input has dynamic `H`/`W` (multiples of 14).
    - **Important:** ImageNet channel normalization (`mean = [0.485, 0.456, 0.406]`, `std = [0.229, 0.224, 0.225]`) is baked **inside** `encoder.onnx`. Do **not** apply ImageNet normalization in C#.
+6. **Embedding (`768`-dim):** `encoder.onnx` outputs `[CLS token (384) | mean of all patch tokens (384)]` after the final LayerNorm of DINOv2-Small.
 
 ---
 
 ## 2. Low-Level Image Statistics (38 Features)
 
-Compute all pixel statistics in `double` (or `float64`) precision on the `224 x 224` RGB image
+Compute all pixel statistics in `double` (or `float64`) precision on the **stats image** (`H x W`, `M = H * W` pixels)
 with `R, G, B in [0.0, 1.0]`, then cast the resulting 38-element vector to `float32`.
+The Sobel interior has `(H-2) x (W-2)` pixels.
 
 ### Helper Definitions
 
@@ -241,31 +307,31 @@ with `R, G, B in [0.0, 1.0]`, then cast the resulting 38-element vector to `floa
 | Index | Name | Exact Formula |
 | ---: | --- | --- |
 | 0 | `aspect_ratio_log` | $\\text{clip}(\\ln(\\text{origWidth} / \\text{origHeight}), -2.0, 2.0)$ |
-| 1 | `lum_mean` | Mean of $Y = 0.299 R + 0.587 G + 0.114 B$ over all $224 \\times 224 = 50{,}176$ pixels |
+| 1 | `lum_mean` | Mean of $Y = 0.299 R + 0.587 G + 0.114 B$ over all $M$ pixels of the stats image |
 | 2 | `lum_std` | Population std (`ddof=0`) of $Y$ |
 | 3 | `lum_p10` | 10th percentile of $Y$ (linear interpolation) |
 | 4 | `lum_p50` | 50th percentile of $Y$ (linear interpolation) |
 | 5 | `lum_p90` | 90th percentile of $Y$ (linear interpolation) |
-| 6 | `sat_mean` | Mean of $S = \\frac{\\max(R,G,B) - \\min(R,G,B)}{\\max(R,G,B) + 10^{-6}}$ over all $50{,}176$ pixels |
+| 6 | `sat_mean` | Mean of $S = \\frac{\\max(R,G,B) - \\min(R,G,B)}{\\max(R,G,B) + 10^{-6}}$ over all $M$ pixels |
 | 7 | `sat_std` | Population std (`ddof=0`) of $S$ |
 | 8 | `sat_p90` | 90th percentile of $S$ (linear interpolation) |
-| 9 | `temp_rb_mean` | Mean of $(R - B)$ over all $50{,}176$ pixels |
-| 10 | `tint_g_rb_mean` | Mean of $(G - 0.5 \\cdot (R + B))$ over all $50{,}176$ pixels |
-| 11 | `edge_mean` | Mean of Sobel gradient magnitude $G$ over the $222 \\times 222 = 49{,}284$ interior pixels |
-| 12 | `edge_p90` | 90th percentile of $G$ over the $49{,}284$ interior pixels |
+| 9 | `temp_rb_mean` | Mean of $(R - B)$ over all $M$ pixels |
+| 10 | `tint_g_rb_mean` | Mean of $(G - 0.5 \\cdot (R + B))$ over all $M$ pixels |
+| 11 | `edge_mean` | Mean of Sobel gradient magnitude $G$ over the $(H-2) \\times (W-2)$ interior pixels |
+| 12 | `edge_p90` | 90th percentile of $G$ over the interior pixels |
 | 13 | `edge_frac_015` | Fraction of interior pixels with $G > 0.15$ (strictly greater) |
 | 14 | `edge_frac_030` | Fraction of interior pixels with $G > 0.30$ (strictly greater) |
-| 15 | `edge_x_mean` | Mean of $|G_x| / 4.0$ over the $222 \\times 222$ interior pixels (vertical edge strength) |
-| 16 | `edge_y_mean` | Mean of $|G_y| / 4.0$ over the $222 \\times 222$ interior pixels (horizontal edge strength) |
+| 15 | `edge_x_mean` | Mean of $|G_x| / 4.0$ over the interior pixels (vertical edge strength) |
+| 16 | `edge_y_mean` | Mean of $|G_y| / 4.0$ over the interior pixels (horizontal edge strength) |
 | 17 | `edge_hv_ratio` | $(\\text{edge\\_x\\_mean} - \\text{edge\\_y\\_mean}) / (\\text{edge\\_x\\_mean} + \\text{edge\\_y\\_mean} + 10^{-6})$ |
 | 18 | `lum_iqr` | $\\text{lum\\_p90} - \\text{lum\\_p10}$ |
 | 19 | `lum_entropy` | Normalized 8-bin Shannon entropy of $Y$: bin $= \\text{clip}(\\lfloor 8 Y \\rfloor, 0, 7)$, $-\\sum_{p_b>0} p_b \\log_2(p_b) / 3.0$ |
-| 20..28 | `grid_lum_r{0..2}c{0..2}` | Row-major 3x3 spatial mean of $Y$ with row/col slices `[0:75]`, `[75:149]`, `[149:224]` |
-| 29..37 | `grid_edge_r{0..2}c{0..2}` | Row-major 3x3 spatial mean of $G$ on the $222 \\times 222$ interior with slices `[0:74]`, `[74:148]`, `[148:222]` |
+| 20..28 | `grid_lum_r{0..2}c{0..2}` | Row-major 3x3 spatial mean of $Y$; for an axis of length `n` the slices are `[0:b1]`, `[b1:b2]`, `[b2:n]` with `b1 = roundHalfUp(n/3)`, `b2 = roundHalfUp(2n/3)` |
+| 29..37 | `grid_edge_r{0..2}c{0..2}` | Row-major 3x3 spatial mean of $G$ on the $(H-2) \\times (W-2)$ interior, same slicing rule with `n = H-2` / `W-2` |
 
 ### 3x3 Sobel Filter Definition (Valid Interior)
 
-For every interior pixel `(y, x)` with `y in [1..222]` and `x in [1..222]`:
+For every interior pixel `(y, x)` with `y in [1..H-2]` and `x in [1..W-2]`:
 
 ```text
 Gx(y, x) = -1 * Y[y-1, x-1] + 1 * Y[y-1, x+1]
@@ -286,11 +352,11 @@ Load `low_level_stats.train_mean`, `low_level_stats.train_std`, and `low_level_s
 stat_std[k] = (stat_raw[k] - train_mean[k]) / (train_std[k] + 1e-6)
 ```
 
-Concatenate the `384`-dim embedding from `encoder.onnx` (DINOv2-Small `vit_small_patch14_dinov2.lvd142m`) with the `38`-dim `stat_std` vector to form the `422`-dim `image_features` vector:
+Concatenate the `768`-dim embedding from `encoder.onnx` (DINOv2-Small `vit_small_patch14_dinov2.lvd142m`, CLS + mean patch token) with the `38`-dim `stat_std` vector to form the `806`-dim `image_features` vector:
 
 ```text
-image_features[0..383]   = embedding[0..383]
-image_features[384..421] = stat_std[0..37]
+image_features[0..767]   = embedding[0..767]
+image_features[768..805] = stat_std[0..37]
 ```
 
 ---
@@ -322,10 +388,10 @@ Use the exact enum order stored in `artifacts/schema.json` (`enums.sortBy`, `enu
 
 ## 4. Inference Workflow in .NET MAUI
 
-1. Preprocess photo once (`224x224` float32 RGB `[0,1]`), run `encoder.onnx` once -> `embedding [1, 384]`.
-2. Compute & standardize the 38 low-level stats -> concatenate to `imgFeat [422]`.
+1. Preprocess photo once (encoder image `[1, 3, encH, encW]` float32 RGB `[0,1]` + stats image), run `encoder.onnx` once -> `embedding [1, 768]`.
+2. Compute & standardize the 38 low-level stats on the stats image -> concatenate to `imgFeat [806]`.
 3. Generate `N` candidate parameter sets (e.g., `N = 100`), encode into `param_features [N, N_params]`.
-4. Tile `imgFeat` to `image_features [N, 422]` (or pass `[1, 422]` if broadcasting is enabled in `schema.json`).
+4. Tile `imgFeat` to `image_features [N, 806]`.
 5. Run `scorer.onnx` once -> `score [N, 1]`. Sort candidates descending by `score` and return the top suggestions.
 """
     spec_path.parent.mkdir(parents=True, exist_ok=True)

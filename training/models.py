@@ -14,7 +14,9 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _HF_HUB_DIR = _PROJECT_ROOT / "cache" / "hf_hub"
 
 DINOV2_MODEL_NAME = "vit_small_patch14_dinov2.lvd142m"
-DINOV2_EMBEDDING_DIM = 384
+DINOV2_TOKEN_DIM = 384
+# Embedding = [CLS token | mean of patch tokens] after the final LayerNorm
+DINOV2_EMBEDDING_DIM = 2 * DINOV2_TOKEN_DIM
 
 
 def _configure_hf_cache() -> None:
@@ -30,8 +32,12 @@ class ImageEncoder(nn.Module):
     """
     DINOv2-Small (ViT-S/14) image encoder with built-in ImageNet channel normalization.
 
-    Input:  [B, 3, 224, 224] float32 RGB in [0.0, 1.0]
-    Output: [B, 384] float32 CLS embedding
+    Accepts any input size that is a multiple of 14 (aspect-preserving inputs, see
+    image_stats.compute_encoder_size); the native 37x37 position embeddings are resampled
+    on the fly to the actual patch grid.
+
+    Input:  [B, 3, H, W] float32 RGB in [0.0, 1.0], H and W multiples of 14
+    Output: [B, 768] float32 = [CLS token (384) | mean of patch tokens (384)]
     """
 
     def __init__(self, pretrained: bool = True) -> None:
@@ -43,9 +49,10 @@ class ImageEncoder(nn.Module):
             DINOV2_MODEL_NAME,
             pretrained=pretrained,
             num_classes=0,
-            img_size=224,
+            dynamic_img_size=True,
         )
-        self.embedding_dim = int(self.backbone.num_features)
+        self.num_prefix_tokens = int(self.backbone.num_prefix_tokens)
+        self.embedding_dim = 2 * int(self.backbone.num_features)
 
         mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
         std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
@@ -54,7 +61,10 @@ class ImageEncoder(nn.Module):
 
     def forward(self, image: torch.Tensor) -> torch.Tensor:
         x = (image - self.imagenet_mean) / self.imagenet_std
-        return self.backbone(x)
+        tokens = self.backbone.forward_features(x)  # [B, prefix + N_patches, 384], final norm applied
+        cls_tok = tokens[:, 0]
+        patch_mean = tokens[:, self.num_prefix_tokens :].mean(dim=1)
+        return torch.cat([cls_tok, patch_mean], dim=1)
 
     def freeze_all(self) -> None:
         for param in self.parameters():
@@ -104,7 +114,7 @@ class ScorerNet(nn.Module):
     Two-Tower Scorer MLP combining [embedding, low_level_stats] with encoded parameter features.
 
     Inputs:
-        image_features: [N, 384 + N_stats]
+        image_features: [N, 768 + N_stats]
         param_features: [N, N_params]
     Output:
         score: [N, 1] unbounded scalar ranking score (no sigmoid)

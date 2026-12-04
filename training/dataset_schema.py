@@ -11,6 +11,15 @@ from typing import Any
 
 from PIL import Image
 
+from .image_stats import (
+    ENCODER_MAX_ASPECT,
+    ENCODER_MIN_GRID,
+    ENCODER_PATCH_BUDGET,
+    ENCODER_PATCH_SIZE,
+    STATS_LONG_SIDE,
+)
+from .models import DINOV2_EMBEDDING_DIM, DINOV2_MODEL_NAME
+
 
 @dataclass
 class ManifestRecord:
@@ -232,8 +241,8 @@ def save_schema(
     stat_names: list[str],
     stat_mean: list[float] | None = None,
     stat_std: list[float] | None = None,
-    embedding_dim: int = 384,
-    backbone_name: str = "vit_small_patch14_dinov2.lvd142m",
+    embedding_dim: int = DINOV2_EMBEDDING_DIM,
+    backbone_name: str = DINOV2_MODEL_NAME,
     onnx_contract: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build and write artifacts/schema.json."""
@@ -241,14 +250,19 @@ def save_schema(
     param_feature_names = build_param_feature_names(enums)
 
     schema: dict[str, Any] = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "backbone": backbone_name,
+        "embedding_pooling": "cls_and_mean_patch",
         "image_preprocessing": {
             "exif_transpose": True,
             "color_space": "RGB",
-            "resize_width": 224,
-            "resize_height": 224,
-            "resize_mode": "bilinear_no_crop",
+            "encoder_resize_mode": "aspect_preserving_patch_budget_bilinear",
+            "encoder_patch_size": ENCODER_PATCH_SIZE,
+            "encoder_patch_budget": ENCODER_PATCH_BUDGET,
+            "encoder_max_aspect": ENCODER_MAX_ASPECT,
+            "encoder_min_grid": ENCODER_MIN_GRID,
+            "stats_resize_mode": "aspect_preserving_long_side_bilinear",
+            "stats_long_side": STATS_LONG_SIDE,
             "pixel_range": [0.0, 1.0],
             "tensor_layout": "NCHW",
             "imagenet_normalization_inside_encoder": True,

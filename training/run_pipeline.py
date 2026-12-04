@@ -17,7 +17,7 @@ from .export_onnx import (
     generate_parity_test_json,
     verify_onnx_parity,
 )
-from .feature_cache import build_feature_cache, load_feature_cache
+from .feature_cache import CACHE_VERSION, ENCODER_INPUTS_FILENAME, build_feature_cache, load_feature_cache
 from .image_stats import LOW_LEVEL_STAT_NAMES, write_feature_spec_md
 from .models import DINOV2_EMBEDDING_DIM, EnsembleScorerNet, ImageEncoder, ScorerConfig, ScorerNet
 from .train_phase1 import run_phase1_tuning
@@ -78,19 +78,22 @@ def run_step_cache(project_root: Path, force: bool = False) -> dict[str, Any]:
     need_rebuild = force or (not cache_path.exists())
     if not need_rebuild:
         cache = load_feature_cache(cache_path)
+        encoder_inputs_path = cache_path.parent / ENCODER_INPUTS_FILENAME
         if (
-            cache["raw_stats"].shape[1] != len(LOW_LEVEL_STAT_NAMES)
+            cache.get("cache_version", 1) != CACHE_VERSION
+            or not encoder_inputs_path.exists()
+            or cache["raw_stats"].shape[1] != len(LOW_LEVEL_STAT_NAMES)
             or "hflip_embeddings" not in cache
             or cache["embeddings"].shape[1] != DINOV2_EMBEDDING_DIM
         ):
-            print("[Cache] Existing cache is outdated (backbone/stats/augmentation changed); rebuilding...")
+            print("[Cache] Existing cache is outdated (preprocessing/backbone/stats changed); rebuilding...")
             need_rebuild = True
         else:
             print(f"[Cache] Loading existing feature cache from {cache_path}")
 
     if need_rebuild:
         print(
-            f"[Cache] Building DINOv2-Small embeddings + {len(LOW_LEVEL_STAT_NAMES)} low-level stats "
+            f"[Cache] Building DINOv2-Small embeddings (CLS + mean patch) + {len(LOW_LEVEL_STAT_NAMES)} low-level stats "
             f"+ hflip train augmentation for {len(records)} images..."
         )
         cache = build_feature_cache(

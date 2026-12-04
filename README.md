@@ -4,10 +4,11 @@
 
 End-to-end toolchain for curating, training, exporting, and running a pairwise ranking model that recommends **Pixelsorter** parameters for any input image.
 
-It consists of three parts:
-1. **Tier-Rating Desktop UI** (`main.py`, `ui/`) — Fast Tkinter interface for rating rendered Pixelsorter variations (`Tier 0`–`3`) into `manifest.jsonl`.
-2. **Training & ONNX Export Pipeline** (`training/`) — Extracts frozen DINOv2-Small embeddings and 38 low-level image statistics, trains a Two-Tower Scorer MLP ensemble with LambdaRank-weighted pairwise ranking loss, and exports verified ONNX models (`encoder.onnx` + `scorer.onnx`) plus C# parity specs.
-3. **Standalone ONNX Inference CLI** (`predict_params.py`) — Suggests diverse top parameter sets for a new image using only ONNX Runtime (no PyTorch required at inference time).
+It consists of four parts:
+1. **Training Data Generator** (`Program.cs`) — C# entrypoint intended to be used inside the console app in [PixelsorterClassLib](https://github.com/h43lb1t0/PixelsorterClassLib) to batch-render random Pixelsorter variations and their parameter JSONs. It lives here rather than in `PixelsorterClassLib` because it is only used for generating training data.
+2. **Tier-Rating Desktop UI** (`main.py`, `ui/`) — Fast Tkinter interface for rating rendered Pixelsorter variations (`Tier 0`–`3`) into `manifest.jsonl`.
+3. **Training & ONNX Export Pipeline** (`training/`) — Extracts frozen DINOv2-Small embeddings and 38 low-level image statistics, trains a Two-Tower Scorer MLP ensemble with LambdaRank-weighted pairwise ranking loss, and exports verified ONNX models (`encoder.onnx` + `scorer.onnx`) plus C# parity specs.
+4. **Standalone ONNX Inference CLI** (`predict_params.py`) — Suggests diverse top parameter sets for a new image using only ONNX Runtime (no PyTorch required at inference time).
 
 ---
 
@@ -29,6 +30,7 @@ uv sync
 
 ```text
 PixelsorterTraining/
+├── Program.cs                  # C# data generator (drop into PixelsorterClassLib's console app)
 ├── main.py                     # Entrypoint for the Tkinter tier-rating UI
 ├── predict_params.py           # Standalone ONNX Runtime CLI for parameter suggestions
 ├── manifest.example.jsonl      # Example schema for manifest.jsonl
@@ -100,7 +102,18 @@ Each line in `manifest.jsonl` corresponds to one source image and its rated vari
 
 ---
 
-## 1. Rating UI
+## 1. Generating Training Data (`Program.cs`)
+
+[`Program.cs`](Program.cs) is meant to be dropped into the console app project in [PixelsorterClassLib](https://github.com/h43lb1t0/PixelsorterClassLib) to generate the rendered training variations. It is kept in this repository rather than committed to `PixelsorterClassLib` because it is only needed for training data generation and not part of the library itself.
+
+When run from the `PixelsorterClassLib` console app:
+- Accepts optional CLI arguments: `<inputDir> <outputDir>` (defaulting to `original/` and `sorted/`).
+- Samples `7` random Pixelsorter variations per source image using the same valid parameter and mask combinations as `PixelsorterApp`.
+- Writes `<stem>_var<NN>.png` and `<stem>_var<NN>.json` to the output directory, automatically skipping images that already have all variations generated.
+
+---
+
+## 2. Rating UI
 
 Launch the desktop rating app:
 
@@ -132,7 +145,7 @@ Optional CLI flags:
 
 ---
 
-## 2. Training & ONNX Export Pipeline
+## 3. Training & ONNX Export Pipeline
 
 Run the full pipeline end-to-end:
 
@@ -162,7 +175,7 @@ uv run python -m training.run_pipeline --step export
 
 ---
 
-## 3. Parameter Recommendation CLI (ONNX)
+## 4. Parameter Recommendation CLI (ONNX)
 
 Predict the best Pixelsorter parameter sets for any image using the exported ONNX models:
 

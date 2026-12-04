@@ -10,6 +10,10 @@ It consists of four parts:
 3. **Training & ONNX Export Pipeline** (`training/`) — Extracts frozen DINOv2-Small embeddings and 38 low-level image statistics, trains a Two-Tower Scorer MLP ensemble with LambdaRank-weighted pairwise ranking loss, and exports verified ONNX models (`encoder.onnx` + `scorer.onnx`) plus C# parity specs.
 4. **Standalone ONNX Inference CLI** (`predict_params.py`) — Suggests diverse top parameter sets for a new image using only ONNX Runtime (no PyTorch required at inference time).
 
+
+**Model weights at Huggingface**
+[h43lb1t0/PixelsorterParamScorrer](https://huggingface.co/h43lb1t0/PixelsorterParamScorrer)
+
 ---
 
 ## Requirements & Setup

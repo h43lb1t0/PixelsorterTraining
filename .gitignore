@@ -1,3 +1,9 @@
+UHD-IQA-database.zip
+UHD-IQA-database/
+manifest.backup.jsonl
+obj/
+original1/
+
 # Python-generated files
 __pycache__/
 *.py[oc]

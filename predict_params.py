@@ -20,6 +20,7 @@ import copy
 import json
 from pathlib import Path
 import random
+import sys
 from typing import Any
 
 import numpy as np
@@ -98,7 +99,8 @@ def sample_random_params(
         masks["subject"] = {
             "detectionSensitivity": round(rng.uniform(s_min, s_max), 2),
             "padding": rng.randint(p_min, p_max),
-            "inverted": rng.random() < 0.17,
+            # PixelsorterApp only allows mask inversion when a single mask is active.
+            "inverted": (n_masks == 1) and (rng.random() < 0.5),
         }
 
     if use_canny:
@@ -113,7 +115,7 @@ def sample_random_params(
         l_max = int(round(float(ranges["luminance.thresholdPercent"]["max"])))
         masks["luminance"] = {
             "thresholdPercent": rng.randint(l_min, l_max),
-            "inverted": rng.random() < 0.17,
+            "inverted": (n_masks == 1) and (rng.random() < 0.5),
         }
 
     params["masks"] = masks
@@ -274,6 +276,119 @@ def _select_diverse_top_k(
     return selected
 
 
+class ParamPredictor:
+    """Reusable ONNX Runtime predictor that keeps encoder and scorer sessions loaded."""
+
+    def __init__(self, artifacts_dir: Path, use_int8: bool = False) -> None:
+        schema_path = artifacts_dir / "schema.json"
+        encoder_name = "encoder_int8.onnx" if use_int8 else "encoder.onnx"
+        encoder_path = artifacts_dir / "onnx" / encoder_name
+        scorer_path = artifacts_dir / "onnx" / "scorer.onnx"
+
+        self.schema: dict[str, Any] = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.stat_mean = np.array(self.schema["low_level_stats"]["train_mean"], dtype=np.float32)
+        self.stat_std = np.array(self.schema["low_level_stats"]["train_std"], dtype=np.float32)
+        self.stat_eps = float(self.schema["low_level_stats"]["standardization_eps"])
+        self.param_encoder = ParamEncoder(self.schema["enums"])
+
+        self.enc_sess = ort.InferenceSession(str(encoder_path), providers=["CPUExecutionProvider"])
+        self.scr_sess = ort.InferenceSession(str(scorer_path), providers=["CPUExecutionProvider"])
+
+    def predict(
+        self,
+        image_path: Path,
+        num_candidates: int = 2000,
+        top_k: int = 5,
+        seed: int | None = None,
+        diverse: bool = True,
+        max_per_sort_by: int = 1,
+        include_sort_by: list[str] | None = None,
+        exclude_sort_by: list[str] | None = None,
+        sort_by_penalty: dict[str, float] | None = None,
+        refine_per_sort_by: int = 3,
+        refine_mutations: int = 16,
+    ) -> list[dict[str, Any]]:
+        all_sort_by = list(self.schema["enums"]["sortBy"])
+        allowed_sort_by = list(include_sort_by) if include_sort_by else list(all_sort_by)
+        if exclude_sort_by:
+            excl = set(exclude_sort_by)
+            allowed_sort_by = [sb for sb in allowed_sort_by if sb not in excl]
+        if not allowed_sort_by:
+            raise ValueError(f"No valid sortBy modes left after filtering! Available: {all_sort_by}")
+        invalid = [sb for sb in allowed_sort_by if sb not in all_sort_by]
+        if invalid:
+            raise ValueError(f"Unknown sortBy mode(s): {invalid}. Available: {all_sort_by}")
+        if sort_by_penalty:
+            bad_pen = [sb for sb in sort_by_penalty if sb not in all_sort_by]
+            if bad_pen:
+                raise ValueError(f"Unknown sortBy mode(s) in penalty: {bad_pen}. Available: {all_sort_by}")
+
+        # 1. Preprocess image & compute low-level statistics
+        enc_hwc, stats_hwc, orig_size = load_and_preprocess_image(image_path)
+        raw_stats = compute_low_level_stats(stats_hwc, orig_size)
+        std_stats = standardize_stats(raw_stats, self.stat_mean, self.stat_std, eps=self.stat_eps)
+        img_nchw = np.transpose(enc_hwc, (2, 0, 1))[None, :, :, :].astype(np.float32)
+
+        # 2. Run encoder once
+        embedding = self.enc_sess.run(["embedding"], {"image": img_nchw})[0][0]
+        img_feat = np.concatenate([embedding, std_stats], axis=0).astype(np.float32)
+
+        # 3. Stage 1: Stratified sampling across sortBy x direction
+        rng = random.Random(seed)
+        candidates = _generate_stratified_candidates(self.schema, rng, num_candidates, allowed_sort_by)
+        scores = _score_candidates(self.scr_sess, self.param_encoder, img_feat, candidates)
+
+        # 4. Stage 2: Local numeric refinement around the best candidates of each sortBy
+        if refine_per_sort_by > 0 and refine_mutations > 0:
+            refined_candidates: list[dict[str, Any]] = []
+            order_s1 = np.argsort(-scores, kind="mergesort")
+            per_sb_counts: dict[str, int] = {}
+            for idx in order_s1:
+                p = candidates[int(idx)]
+                sb = p["sortBy"]
+                if per_sb_counts.get(sb, 0) >= refine_per_sort_by:
+                    continue
+                per_sb_counts[sb] = per_sb_counts.get(sb, 0) + 1
+                for _ in range(refine_mutations):
+                    refined_candidates.append(_perturb_params(p, self.schema, rng))
+                if len(per_sb_counts) == len(allowed_sort_by) and all(
+                    c >= refine_per_sort_by for c in per_sb_counts.values()
+                ):
+                    break
+
+            if refined_candidates:
+                refined_scores = _score_candidates(
+                    self.scr_sess, self.param_encoder, img_feat, refined_candidates
+                )
+                candidates = candidates + refined_candidates
+                scores = np.concatenate([scores, refined_scores], axis=0)
+
+        # 5. Apply optional per-sortBy score penalties (post-refinement so each sortBy is refined fairly)
+        if sort_by_penalty:
+            penalties = np.array(
+                [float(sort_by_penalty.get(c["sortBy"], 0.0)) for c in candidates],
+                dtype=np.float32,
+            )
+            scores = scores - penalties
+
+        # 6. Rank & select top_k (with optional sortBy diversity)
+        if diverse:
+            chosen_indices = _select_diverse_top_k(
+                candidates, scores, min(top_k, len(candidates)), max_per_sort_by=max_per_sort_by
+            )
+        else:
+            chosen_indices = np.argsort(-scores, kind="mergesort")[: min(top_k, len(candidates))].tolist()
+
+        return [
+            {
+                "rank": rank + 1,
+                "score": float(scores[idx]),
+                "params": candidates[int(idx)],
+            }
+            for rank, idx in enumerate(chosen_indices)
+        ]
+
+
 def predict_best_params(
     image_path: Path,
     artifacts_dir: Path,
@@ -284,91 +399,68 @@ def predict_best_params(
     max_per_sort_by: int = 1,
     include_sort_by: list[str] | None = None,
     exclude_sort_by: list[str] | None = None,
+    sort_by_penalty: dict[str, float] | None = None,
     refine_per_sort_by: int = 3,
     refine_mutations: int = 16,
+    use_int8: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Encode the image once via encoder.onnx, run a 2-stage search (stratified sampling
     + local numeric refinement) via scorer.onnx, and return the top_k results.
     """
-    schema_path = artifacts_dir / "schema.json"
-    encoder_path = artifacts_dir / "onnx" / "encoder.onnx"
-    scorer_path = artifacts_dir / "onnx" / "scorer.onnx"
+    predictor = ParamPredictor(artifacts_dir=artifacts_dir, use_int8=use_int8)
+    return predictor.predict(
+        image_path=image_path,
+        num_candidates=num_candidates,
+        top_k=top_k,
+        seed=seed,
+        diverse=diverse,
+        max_per_sort_by=max_per_sort_by,
+        include_sort_by=include_sort_by,
+        exclude_sort_by=exclude_sort_by,
+        sort_by_penalty=sort_by_penalty,
+        refine_per_sort_by=refine_per_sort_by,
+        refine_mutations=refine_mutations,
+    )
 
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
-    stat_mean = np.array(schema["low_level_stats"]["train_mean"], dtype=np.float32)
-    stat_std = np.array(schema["low_level_stats"]["train_std"], dtype=np.float32)
-    stat_eps = float(schema["low_level_stats"]["standardization_eps"])
 
-    all_sort_by = list(schema["enums"]["sortBy"])
-    allowed_sort_by = list(include_sort_by) if include_sort_by else list(all_sort_by)
-    if exclude_sort_by:
-        excl = set(exclude_sort_by)
-        allowed_sort_by = [sb for sb in allowed_sort_by if sb not in excl]
-    if not allowed_sort_by:
-        raise ValueError(f"No valid sortBy modes left after filtering! Available: {all_sort_by}")
-    invalid = [sb for sb in allowed_sort_by if sb not in all_sort_by]
-    if invalid:
-        raise ValueError(f"Unknown sortBy mode(s): {invalid}. Available: {all_sort_by}")
+def _run_worker(args: argparse.Namespace) -> None:
+    """Persistent JSONL stdin/stdout worker so callers load ONNX sessions only once."""
+    predictor = ParamPredictor(artifacts_dir=args.artifacts_dir, use_int8=args.int8)
+    default_include = _parse_csv_list(args.sort_by)
+    default_exclude = _parse_csv_list(args.exclude_sort_by)
+    default_penalty = _parse_sort_by_penalties(args.sort_by_penalty)
+    if default_penalty:
+        all_sort_by = list(predictor.schema["enums"]["sortBy"])
+        bad_pen = [sb for sb in default_penalty if sb not in all_sort_by]
+        if bad_pen:
+            raise ValueError(f"Unknown sortBy mode(s) in penalty: {bad_pen}. Available: {all_sort_by}")
 
-    # 1. Preprocess image & compute low-level statistics
-    enc_hwc, stats_hwc, orig_size = load_and_preprocess_image(image_path)
-    raw_stats = compute_low_level_stats(stats_hwc, orig_size)
-    std_stats = standardize_stats(raw_stats, stat_mean, stat_std, eps=stat_eps)
-    img_nchw = np.transpose(enc_hwc, (2, 0, 1))[None, :, :, :].astype(np.float32)
+    print(json.dumps({"ready": True}), flush=True)
 
-    # 2. Run encoder.onnx once
-    enc_sess = ort.InferenceSession(str(encoder_path), providers=["CPUExecutionProvider"])
-    embedding = enc_sess.run(["embedding"], {"image": img_nchw})[0][0]
-    img_feat = np.concatenate([embedding, std_stats], axis=0).astype(np.float32)
-
-    # 3. Stage 1: Stratified sampling across sortBy x direction
-    rng = random.Random(seed)
-    param_encoder = ParamEncoder(schema["enums"])
-    scr_sess = ort.InferenceSession(str(scorer_path), providers=["CPUExecutionProvider"])
-
-    candidates = _generate_stratified_candidates(schema, rng, num_candidates, allowed_sort_by)
-    scores = _score_candidates(scr_sess, param_encoder, img_feat, candidates)
-
-    # 4. Stage 2: Local numeric refinement around the best candidates of each sortBy
-    if refine_per_sort_by > 0 and refine_mutations > 0:
-        refined_candidates: list[dict[str, Any]] = []
-        order_s1 = np.argsort(-scores, kind="mergesort")
-        per_sb_counts: dict[str, int] = {}
-        for idx in order_s1:
-            p = candidates[int(idx)]
-            sb = p["sortBy"]
-            if per_sb_counts.get(sb, 0) >= refine_per_sort_by:
-                continue
-            per_sb_counts[sb] = per_sb_counts.get(sb, 0) + 1
-            for _ in range(refine_mutations):
-                refined_candidates.append(_perturb_params(p, schema, rng))
-            if len(per_sb_counts) == len(allowed_sort_by) and all(
-                c >= refine_per_sort_by for c in per_sb_counts.values()
-            ):
-                break
-
-        if refined_candidates:
-            refined_scores = _score_candidates(scr_sess, param_encoder, img_feat, refined_candidates)
-            candidates = candidates + refined_candidates
-            scores = np.concatenate([scores, refined_scores], axis=0)
-
-    # 5. Rank & select top_k (with optional sortBy diversity)
-    if diverse:
-        chosen_indices = _select_diverse_top_k(
-            candidates, scores, min(top_k, len(candidates)), max_per_sort_by=max_per_sort_by
-        )
-    else:
-        chosen_indices = np.argsort(-scores, kind="mergesort")[: min(top_k, len(candidates))].tolist()
-
-    return [
-        {
-            "rank": rank + 1,
-            "score": float(scores[idx]),
-            "params": candidates[int(idx)],
-        }
-        for rank, idx in enumerate(chosen_indices)
-    ]
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line) if line.startswith("{") else {"image": line}
+            image_path = Path(req["image"])
+            if not image_path.exists():
+                raise FileNotFoundError(f"Image not found: {image_path}")
+            results = predictor.predict(
+                image_path=image_path,
+                num_candidates=int(req.get("candidates", args.candidates)),
+                top_k=int(req.get("top_k", args.top_k)),
+                seed=req.get("seed", args.seed),
+                diverse=bool(req.get("diverse", not args.no_diverse)),
+                max_per_sort_by=int(req.get("max_per_sort_by", args.max_per_sort_by)),
+                include_sort_by=req.get("include_sort_by", default_include),
+                exclude_sort_by=req.get("exclude_sort_by", default_exclude),
+                sort_by_penalty=req.get("sort_by_penalty", default_penalty),
+            )
+            print(json.dumps({"ok": True, "results": results}, ensure_ascii=False), flush=True)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), flush=True)
 
 
 def _format_summary(params: dict[str, Any]) -> str:
@@ -407,11 +499,42 @@ def _parse_csv_list(raw: list[str] | None) -> list[str] | None:
     return out or None
 
 
+def _parse_sort_by_penalties(raw: list[str] | None) -> dict[str, float] | None:
+    """Parse specs like ['Lightness=0.55', 'Warmth=0.1'] into {'Lightness': 0.55, 'Warmth': 0.1}."""
+    items = _parse_csv_list(raw)
+    if not items:
+        return None
+    out: dict[str, float] = {}
+    for entry in items:
+        if entry.lower() == "none":
+            continue
+        if "=" not in entry:
+            raise ValueError(
+                f"Invalid --sort-by-penalty entry '{entry}'. Expected MODE=VALUE (e.g. Lightness=0.55)."
+            )
+        mode, val_str = entry.split("=", 1)
+        mode = mode.strip()
+        val = float(val_str.strip())
+        if val != 0.0:
+            out[mode] = val
+    return out or None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Suggest top Pixelsorter parameters for an input image using ONNX models."
     )
-    parser.add_argument("image", type=Path, help="Path to input image")
+    parser.add_argument("image", nargs="?", type=Path, help="Path to input image (omit with --worker)")
+    parser.add_argument(
+        "--worker",
+        action="store_true",
+        help="Run as a persistent JSONL stdin/stdout worker (loads ONNX models once)",
+    )
+    parser.add_argument(
+        "--int8",
+        action="store_true",
+        help="Use encoder_int8.onnx instead of FP32 encoder.onnx for faster CPU inference",
+    )
     parser.add_argument(
         "--candidates",
         type=int,
@@ -454,6 +577,12 @@ def main() -> None:
         help="Exclude specific sortBy mode(s), e.g. --exclude-sort-by Lightness",
     )
     parser.add_argument(
+        "--sort-by-penalty",
+        action="append",
+        default=None,
+        help="Subtract a score penalty from specific sortBy mode(s), e.g. --sort-by-penalty Lightness=0.55",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Output only machine-readable JSON (if --top-k 1, outputs the single best params object)",
@@ -466,9 +595,16 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.worker:
+        _run_worker(args)
+        return
+
+    if args.image is None:
+        parser.error("the following arguments are required: image (unless --worker is set)")
     if not args.image.exists():
         raise FileNotFoundError(f"Image not found: {args.image}")
 
+    penalties = _parse_sort_by_penalties(args.sort_by_penalty)
     results = predict_best_params(
         image_path=args.image,
         artifacts_dir=args.artifacts_dir,
@@ -479,6 +615,8 @@ def main() -> None:
         max_per_sort_by=args.max_per_sort_by,
         include_sort_by=_parse_csv_list(args.sort_by),
         exclude_sort_by=_parse_csv_list(args.exclude_sort_by),
+        sort_by_penalty=penalties,
+        use_int8=args.int8,
     )
 
     if args.json:
@@ -487,7 +625,10 @@ def main() -> None:
         return
 
     mode_str = f"divers (max {args.max_per_sort_by}/sortBy)" if not args.no_diverse else "raw top-k"
-    print(f"Bild: {args.image} ({args.candidates} stratifizierte Kandidaten + lokale Verfeinerung, {mode_str})\n")
+    pen_str = (
+        f", Penalty: {', '.join(f'{k}-{v:g}' for k, v in penalties.items())}" if penalties else ""
+    )
+    print(f"Bild: {args.image} ({args.candidates} stratifizierte Kandidaten + lokale Verfeinerung, {mode_str}{pen_str})\n")
     for item in results:
         print(f"#{item['rank']}  Score: {item['score']:+.4f}  ->  {_format_summary(item['params'])}")
     print("\nBester Parameter-Satz (JSON):")
